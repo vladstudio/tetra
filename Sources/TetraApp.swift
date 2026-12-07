@@ -59,8 +59,6 @@ struct TetraApp: App {
                 : hasError ? Self.warningIcon
                 : Self.menuBarIcon)
         }
-        Window("History", id: "history") { HistoryView() }
-            .defaultSize(width: 720, height: 480)
     }
 }
 
@@ -164,7 +162,6 @@ func runCommand(command: String, text: String) async {
 // MARK: - Menu Bar View
 
 struct MenuBarView: View {
-    @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin = LoginItem.isEnabled
     @State private var accessibilityGranted = Permissions.isGranted(.accessibility)
 
@@ -228,11 +225,6 @@ struct MenuBarView: View {
         Button("Open Config") {
             let path = ConfigDir.url(for: "tetra").appendingPathComponent("config.json")
             NSWorkspace.shared.open(path)
-        }
-
-        Button("Show History") {
-            NSApp.activate(ignoringOtherApps: true)
-            openWindow(id: "history")
         }
 
         Toggle("Start at Login", isOn: $launchAtLogin)
