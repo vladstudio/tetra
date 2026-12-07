@@ -13,7 +13,7 @@ enum PromptCommand {
         guard let llmName = parsed.metadata.llm, !llmName.isEmpty else {
             throw TetraError.invalidPrompt("\(path.lastPathComponent) is missing 'llm' frontmatter")
         }
-        guard let llm = ConfigManager.shared.config.llms[llmName] else {
+        guard let llm = await MainActor.run(body: { ConfigManager.shared.config.llms[llmName] }) else {
             throw TetraError.unknownLLM(llmName)
         }
         guard !llm.model.isEmpty else {

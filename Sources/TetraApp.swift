@@ -5,13 +5,53 @@ import SwiftUI
 @MainActor
 final class CommandState {
     static let shared = CommandState()
-    var isRunning = false
-    var runningCommand: String?
-    var runningProcess: Process?
-    var runningTask: Task<Void, Never>?
+
+    private struct Entry {
+        let id: UUID
+        let command: String
+        var process: Process?
+        var isCancelled = false
+        let cancel: () -> Void
+    }
+
+    private var active: [Entry] = []
+
+    var isRunning: Bool { !active.isEmpty }
+    var runningCommand: String? { active.last?.command }
+
     func cancel() {
-        runningProcess?.terminate()
-        runningTask?.cancel()
+        for i in active.indices {
+            active[i].isCancelled = true
+            active[i].process?.terminate()
+            active[i].cancel()
+        }
+    }
+
+    func run(command: String, input: String, args: [String: String] = [:]) async throws -> String {
+        let id = UUID()
+        let task = Task {
+            try await CommandRunner.shared.run(command: command, input: input, args: args) { process in
+                Task { @MainActor in
+                    guard let idx = self.active.firstIndex(where: { $0.id == id }) else { return }
+                    if self.active[idx].isCancelled {
+                        process.terminate()
+                    } else {
+                        self.active[idx].process = process
+                    }
+                }
+            }
+        }
+        active.append(Entry(id: id, command: command, cancel: { task.cancel() }))
+        defer { active.removeAll { $0.id == id } }
+
+        let result: Result<String, Error>
+        do {
+            result = .success(try await task.value)
+        } catch {
+            result = .failure(error)
+        }
+        if task.isCancelled { throw CancellationError() }
+        return try result.get()
     }
 }
 
@@ -134,29 +174,15 @@ func runCommand(command: String, text: String) async {
         NSSound.beep()
         return
     }
-    let task = Task {
-        CommandState.shared.isRunning = true
-        CommandState.shared.runningCommand = command
-        defer {
-            CommandState.shared.isRunning = false
-            CommandState.shared.runningCommand = nil
-            CommandState.shared.runningProcess = nil
-            CommandState.shared.runningTask = nil
-        }
-        do {
-            let result = try await CommandRunner.shared.run(command: command, input: text) { process in
-                DispatchQueue.main.async { CommandState.shared.runningProcess = process }
-            }
-            guard !Task.isCancelled else { return }
-            if !result.isEmpty { TextInjector.inject(result) }
-        } catch {
-            guard !Task.isCancelled else { return }
-            AppStatus.shared.lastError = error.localizedDescription
-            NSSound.beep()
-        }
+    do {
+        let result = try await CommandState.shared.run(command: command, input: text)
+        if !result.isEmpty { TextInjector.inject(result) }
+    } catch is CancellationError {
+        return
+    } catch {
+        AppStatus.shared.lastError = error.localizedDescription
+        NSSound.beep()
     }
-    CommandState.shared.runningTask = task
-    await task.value
 }
 
 // MARK: - Menu Bar View

@@ -5,9 +5,9 @@ final class TetraServer: @unchecked Sendable {
     private var listener: NWListener?
 
     /// Returns nil on success, or an error message on failure.
+    @MainActor
     @discardableResult
     func start(port: UInt16) -> String? {
-        dispatchPrecondition(condition: .onQueue(.main))
         do {
             guard let nwPort = NWEndpoint.Port(rawValue: port) else {
                 let msg = "Invalid port: \(port)"
@@ -28,8 +28,8 @@ final class TetraServer: @unchecked Sendable {
         return nil
     }
 
+    @MainActor
     func stop() {
-        dispatchPrecondition(condition: .onQueue(.main))
         listener?.cancel()
         listener = nil
     }
@@ -144,16 +144,12 @@ final class TetraServer: @unchecked Sendable {
             }
             let args = json["args"] as? [String: String] ?? [:]
             Task { @MainActor in
-                CommandState.shared.isRunning = true
-                CommandState.shared.runningCommand = command
                 do {
-                    let result = try await CommandRunner.shared.run(command: command, input: text, args: args)
+                    let result = try await CommandState.shared.run(command: command, input: text, args: args)
                     self.respond(conn, json: ["result": result])
                 } catch {
                     self.respond(conn, status: 500, json: ["error": error.localizedDescription])
                 }
-                CommandState.shared.isRunning = false
-                CommandState.shared.runningCommand = nil
             }
 
         default:

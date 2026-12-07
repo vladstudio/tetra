@@ -32,24 +32,18 @@ struct LLMConfig: Codable, Sendable {
     var apiKey: String?
 }
 
-class ConfigManager: @unchecked Sendable {
+@MainActor
+final class ConfigManager {
     static let shared = ConfigManager()
 
-    private var _config: TetraConfig = TetraConfig()
-    private let lock = NSLock()
+    private(set) var config: TetraConfig = TetraConfig()
     private let configDir: URL
     private let configFile: URL
     private var dirMonitor: DispatchSourceFileSystemObject?
     private var fileMonitor: DispatchSourceFileSystemObject?
-    private var debounceItem: DispatchWorkItem?
+    private var reloadTask: Task<Void, Never>?
 
-    var config: TetraConfig {
-        lock.lock()
-        defer { lock.unlock() }
-        return _config
-    }
-
-    @MainActor var onChange: (@MainActor () -> Void)?
+    var onChange: (() -> Void)?
 
     private init() {
         ConfigDir.migrateDirectory(from: "~/.tetra", to: "tetra")
@@ -60,22 +54,18 @@ class ConfigManager: @unchecked Sendable {
     }
 
     private func load() {
-        if !Thread.isMainThread { DispatchQueue.main.sync { self.load() }; return }
         if !FileManager.default.fileExists(atPath: configFile.path) {
             createDefaultConfig()
         }
 
         guard let data = try? Data(contentsOf: configFile) else { return }
         do {
-            let parsed = try JSONDecoder().decode(TetraConfig.self, from: data)
-            lock.lock()
-            _config = parsed
-            lock.unlock()
-            MainActor.assumeIsolated { AppStatus.shared.configError = nil }
+            config = try JSONDecoder().decode(TetraConfig.self, from: data)
+            AppStatus.shared.configError = nil
         } catch {
             let msg = error.localizedDescription
             print("[Tetra] Config parse error: \(msg)")
-            MainActor.assumeIsolated { AppStatus.shared.configError = msg }
+            AppStatus.shared.configError = msg
         }
     }
 
@@ -103,37 +93,35 @@ class ConfigManager: @unchecked Sendable {
     }
 
     private func watchDir() {
-        let fd = open(configDir.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .rename], queue: .main)
-        source.setEventHandler { [weak self] in self?.scheduleReload(rewatchFile: true) }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        dirMonitor = source
+        dirMonitor = makeMonitor(url: configDir, events: [.write, .rename])
     }
 
     private func watchFileFd() {
         fileMonitor?.cancel()
-        let fd = open(configFile.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
-        source.setEventHandler { [weak self] in self?.scheduleReload(rewatchFile: true) }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        fileMonitor = source
+        fileMonitor = makeMonitor(url: configFile, events: [.write, .extend, .delete, .rename])
     }
 
-    private func scheduleReload(rewatchFile: Bool) {
-        debounceItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.load()
-            if rewatchFile { self.watchFileFd() }
-            MainActor.assumeIsolated { self.onChange?() }
+    private func makeMonitor(url: URL, events: DispatchSource.FileSystemEvent) -> DispatchSourceFileSystemObject? {
+        let fd = open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: events, queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in self?.scheduleReload() }
         }
-        debounceItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    private func scheduleReload() {
+        reloadTask?.cancel()
+        reloadTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            load()
+            watchFileFd()
+            onChange?()
+        }
     }
 }
