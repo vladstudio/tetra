@@ -61,7 +61,7 @@ final class CommandRunner: Sendable {
         listCommandItems().map(\.name)
     }
 
-    func run(command: String, input: String, args: [String: String] = [:], onProcess: (@Sendable (Process) -> Void)? = nil) async throws -> String {
+    func run(command: String, input: String, args: [String: String] = [:]) async throws -> String {
         let count = activeCount.withLock { $0 += 1; return $0 }
         defer { activeCount.withLock { $0 -= 1 } }
         guard count <= 8 else { throw TetraError.tooManyProcesses }
@@ -77,76 +77,30 @@ final class CommandRunner: Sendable {
         var env = ProcessInfo.processInfo.environment
         if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
 
-        let process = Process()
-        if let (exec, processArgs) = interpreter(for: commandFile) {
-            process.executableURL = URL(fileURLWithPath: exec)
-            process.arguments = processArgs
-        } else {
-            process.executableURL = commandFile
+        let (executable, processArgs) = interpreter(for: commandFile)
+            .map { (URL(fileURLWithPath: $0.0), $0.1) }
+            ?? (commandFile, [])
+
+        let output: ProcessOutput
+        do {
+            output = try await AsyncProcess.run(
+                executable: executable,
+                arguments: processArgs,
+                environment: env,
+                input: Data(input.utf8),
+                timeout: .seconds(30)
+            )
+        } catch AsyncProcessError.timedOut {
+            throw TetraError.commandTimeout(command)
         }
-        process.environment = env
 
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardInput = stdinPipe
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        try process.run()
-        onProcess?(process)
-
-        stdinPipe.fileHandleForWriting.write(Data(input.utf8))
-        stdinPipe.fileHandleForWriting.closeFile()
-
-        // Run blocking I/O off the cooperative thread pool
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global().async {
-                // Kill process after 30 seconds
-                let timedOut = OSAllocatedUnfairLock(initialState: false)
-                let timeoutItem = DispatchWorkItem {
-                    timedOut.withLock { $0 = true }
-                    process.terminate()
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-                        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                    }
-                }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeoutItem)
-
-                // Read both pipes concurrently to avoid deadlock.
-                // Each var is written exactly once, and group.wait() synchronizes before reads.
-                nonisolated(unsafe) var outData = Data()
-                nonisolated(unsafe) var errData = Data()
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global().async {
-                    outData = CommandRunner.readPipe(stdoutPipe.fileHandleForReading)
-                    group.leave()
-                }
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = CommandRunner.readPipe(stderrPipe.fileHandleForReading)
-                    group.leave()
-                }
-                group.wait()
-                process.waitUntilExit()
-                timeoutItem.cancel()
-
-                if process.terminationStatus != 0 {
-                    if timedOut.withLock({ $0 }) {
-                        continuation.resume(throwing: TetraError.commandTimeout(command))
-                    } else {
-                        let stderr = String(data: errData, encoding: .utf8) ?? ""
-                        continuation.resume(throwing: TetraError.commandFailed(command, stderr))
-                    }
-                    return
-                }
-
-                let result = String(data: outData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                continuation.resume(returning: result)
-            }
+        if output.status != 0 {
+            let stderr = String(data: output.stderr, encoding: .utf8) ?? ""
+            throw TetraError.commandFailed(command, stderr)
         }
+
+        return String(data: output.stdout, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     func createSampleCommands() {
@@ -196,18 +150,5 @@ final class CommandRunner: Sendable {
         case "js":         return ("/usr/bin/env", ["node", path.path])
         default:           return nil
         }
-    }
-
-    private static let maxOutput = 10_000_000 // 10 MB
-
-    private static func readPipe(_ fh: FileHandle) -> Data {
-        var data = Data()
-        while data.count < maxOutput {
-            let chunk = fh.readData(ofLength: min(65536, maxOutput - data.count))
-            if chunk.isEmpty { break }
-            data.append(chunk)
-        }
-        while !fh.readData(ofLength: 65536).isEmpty {} // drain to avoid pipe deadlock
-        return data
     }
 }

@@ -6,52 +6,28 @@ import SwiftUI
 final class CommandState {
     static let shared = CommandState()
 
-    private struct Entry {
-        let id: UUID
-        let command: String
-        var process: Process?
-        var isCancelled = false
-        let cancel: () -> Void
-    }
-
-    private var active: [Entry] = []
+    private var active: [(id: UUID, command: String, task: Task<String, Error>)] = []
 
     var isRunning: Bool { !active.isEmpty }
     var runningCommand: String? { active.last?.command }
 
     func cancel() {
-        for i in active.indices {
-            active[i].isCancelled = true
-            active[i].process?.terminate()
-            active[i].cancel()
+        for entry in active {
+            entry.task.cancel()
         }
     }
 
     func run(command: String, input: String, args: [String: String] = [:]) async throws -> String {
         let id = UUID()
         let task = Task {
-            try await CommandRunner.shared.run(command: command, input: input, args: args) { process in
-                Task { @MainActor in
-                    guard let idx = self.active.firstIndex(where: { $0.id == id }) else { return }
-                    if self.active[idx].isCancelled {
-                        process.terminate()
-                    } else {
-                        self.active[idx].process = process
-                    }
-                }
-            }
+            try await CommandRunner.shared.run(command: command, input: input, args: args)
         }
-        active.append(Entry(id: id, command: command, cancel: { task.cancel() }))
+        active.append((id: id, command: command, task: task))
         defer { active.removeAll { $0.id == id } }
 
-        let result: Result<String, Error>
-        do {
-            result = .success(try await task.value)
-        } catch {
-            result = .failure(error)
-        }
+        let result = try await task.value
         if task.isCancelled { throw CancellationError() }
-        return try result.get()
+        return result
     }
 }
 
