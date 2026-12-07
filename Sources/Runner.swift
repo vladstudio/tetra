@@ -24,6 +24,14 @@ enum TetraError: LocalizedError {
     }
 }
 
+struct CommandItem: Pickable, Sendable {
+    enum Kind: Sendable { case prompt, script }
+    let name: String
+    let kind: Kind
+    var displayText: String { name }
+    var searchText: String { name }
+}
+
 final class CommandRunner: Sendable {
     static let shared = CommandRunner()
 
@@ -34,14 +42,23 @@ final class CommandRunner: Sendable {
     /// triggered when the picker has no matches and the user hits Enter.
     static let customFileName = "Custom.prompt.md"
 
-    func listCommands() -> [String] {
+    func listCommandItems() -> [CommandItem] {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: commandsDir, includingPropertiesForKeys: nil) else { return [] }
-        let names = files
-            .filter { !$0.lastPathComponent.hasPrefix(".") }
-            .filter { $0.lastPathComponent != Self.customFileName }
-            .map { commandName(for: $0) }
-        return Array(Set(names)).sorted()
+        var byName: [String: CommandItem] = [:]
+        for file in files.sorted(by: { commandPriority($0) < commandPriority($1) }) {
+            let fileName = file.lastPathComponent
+            guard !fileName.hasPrefix("."), fileName != Self.customFileName else { continue }
+            let name = commandName(for: file)
+            if byName[name] == nil {
+                byName[name] = CommandItem(name: name, kind: isPromptCommand(file) ? .prompt : .script)
+            }
+        }
+        return byName.values.sorted { $0.name < $1.name }
+    }
+
+    func listCommands() -> [String] {
+        listCommandItems().map(\.name)
     }
 
     func run(command: String, input: String, args: [String: String] = [:], onProcess: (@Sendable (Process) -> Void)? = nil) async throws -> String {

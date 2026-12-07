@@ -2,7 +2,7 @@ import AppKit
 import MacAppKit
 
 @MainActor
-final class CommandPicker: PickerPanel<String> {
+final class CommandPicker: PickerPanel<CommandItem> {
     static let shared = CommandPicker()
 
     private enum InputSource { case selection, clipboard, empty, unknown }
@@ -11,20 +11,20 @@ final class CommandPicker: PickerPanel<String> {
     private var inputSource: InputSource = .empty
 
     init() {
-        super.init(title: "Transform", placeholder: "Search commands…",
-                   searchKey: "CommandPicker.lastSearch",
-                   appearance: NSAppearance(named: .darkAqua))
+        super.init(title: "Transform", placeholder: "Search commands or type a prompt…",
+                   searchKey: "CommandPicker.lastSearch")
+        dismissOnResignKey = true
         setFilter { query, commands in
             let q = query.lowercased()
-            return commands.compactMap { c -> (String, Int)? in
-                Fuzzy.score(query: q, target: c.lowercased()).map { (c, $0) }
+            return commands.compactMap { c -> (CommandItem, Int)? in
+                Fuzzy.score(query: q, target: c.name.lowercased()).map { (c, $0) }
             }
             .sorted { $0.1 > $1.1 }.map { $0.0 }
         }
         onPick { [weak self] _, command in
-            self?.run(command: command, prefix: nil)
+            self?.run(command: command.name, prefix: nil)
         }
-        onEmptyPick { [weak self] query in
+        onEmptyPick(title: "Run custom prompt", icon: "sparkles") { [weak self] query in
             self?.runCustom(query)
         }
     }
@@ -36,7 +36,7 @@ final class CommandPicker: PickerPanel<String> {
             Permissions.openSettings(.accessibility)
             return
         }
-        let commands = CommandRunner.shared.listCommands()
+        let commands = CommandRunner.shared.listCommandItems()
         guard !commands.isEmpty else { return }
 
         // AX answers synchronously for most apps. AX-blind ones (VS Code,
@@ -75,21 +75,79 @@ final class CommandPicker: PickerPanel<String> {
 
     private func decide(_ source: InputSource, _ text: String?) {
         inputSource = source
+        let preview = text.map { " · \(Self.snippet(of: $0))" } ?? ""
         switch source {
         case .selection:
-            title = "Transform selected text"
-            setHint(nil)
+            setFooter(icon: "text.cursor", text: "Selection\(preview)")
         case .clipboard:
-            title = "Transform and paste"
-            setHint(nil)
+            setFooter(icon: "doc.on.clipboard", text: "Clipboard\(preview)")
         case .empty:
-            title = "Transform"
-            setHint("Select some text or copy text to clipboard to transform it with Tetra.")
+            setFooter(icon: "info.circle", text: "Select or copy text to transform")
         case .unknown:
-            title = "Transform"
-            setHint(nil)
+            setFooter(icon: "text.cursor", text: "Transform")
         }
-        if let text { title += ": " + Self.snippet(of: text) }
+    }
+
+    // MARK: - Cell rendering
+
+    private static let commandCellID = NSUserInterfaceItemIdentifier("command")
+    private static let kindTagID = NSUserInterfaceItemIdentifier("kind")
+
+    override func tableView(_ tv: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
+        let item = filtered[row]
+        let iconName = item.kind == .prompt ? "sparkles" : "terminal"
+        let icon = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        let kindText = item.kind == .prompt ? "Prompt" : "Script"
+
+        if let cell = tv.makeView(withIdentifier: Self.commandCellID, owner: nil) as? NSTableCellView {
+            cell.imageView?.image = icon
+            cell.textField?.stringValue = item.name
+            (cell.subviews.first { $0.identifier == Self.kindTagID } as? NSTextField)?.stringValue = kindText
+            return cell
+        }
+
+        let cell = NSTableCellView()
+        cell.identifier = Self.commandCellID
+
+        let iv = NSImageView()
+        iv.image = icon
+        iv.contentTintColor = .secondaryLabelColor
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(iv)
+        cell.imageView = iv
+
+        let tf = NSTextField(labelWithString: item.name)
+        tf.font = .systemFont(ofSize: 14, weight: .regular)
+        tf.lineBreakMode = .byTruncatingTail
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(tf)
+        cell.textField = tf
+
+        let kind = NSTextField(labelWithString: kindText)
+        kind.identifier = Self.kindTagID
+        kind.font = .systemFont(ofSize: 11, weight: .regular)
+        kind.textColor = .tertiaryLabelColor
+        kind.alignment = .right
+        kind.setContentHuggingPriority(.required, for: .horizontal)
+        kind.setContentCompressionResistancePriority(.required, for: .horizontal)
+        kind.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(kind)
+
+        NSLayoutConstraint.activate([
+            iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+            iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            iv.widthAnchor.constraint(equalToConstant: 16),
+            iv.heightAnchor.constraint(equalToConstant: 16),
+
+            tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+            tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+
+            kind.leadingAnchor.constraint(greaterThanOrEqualTo: tf.trailingAnchor, constant: 8),
+            kind.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+            kind.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        return cell
     }
 
     /// Selected text on the focused element of `app`, or nil when there is
