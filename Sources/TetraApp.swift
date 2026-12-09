@@ -237,7 +237,7 @@ struct MenuBarView: View {
             }
 
         Button("About Tetra") {
-            NSWorkspace.shared.open(URL(string: "https://apps.vlad.studio/tetra")!)
+            NSWorkspace.shared.open(URL(string: "https://vlad.studio/tetra")!)
         }
 
         Divider()
